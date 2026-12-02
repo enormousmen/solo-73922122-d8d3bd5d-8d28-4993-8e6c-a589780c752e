@@ -53,6 +53,22 @@ def create_app():
         result = state.send_frame(src, net)
         return jsonify({"result": result, "state": state.snapshot()})
 
+    @app.post("/api/sampling")
+    def set_sampling():
+        payload = request.get_json(silent=True) or {}
+        if "enabled" not in payload or not isinstance(payload["enabled"], bool):
+            return jsonify({"ok": False, "error": "enabled 必须是布尔值"}), 400
+        result = state.set_sampling(payload["enabled"])
+        return jsonify({"result": result, "state": state.snapshot()})
+
+    @app.post("/api/mirror/read")
+    def read_mirror():
+        try:
+            copy = state.read_mirror()
+        except EngineError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        return jsonify({"ok": True, "copy": copy, "state": state.snapshot()})
+
     @app.errorhandler(404)
     def not_found(_err):
         return jsonify({"ok": False, "error": "not found"}), 404

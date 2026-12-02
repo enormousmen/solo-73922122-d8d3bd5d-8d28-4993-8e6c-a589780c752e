@@ -144,6 +144,40 @@
   .verdict.drop { color: var(--warn); }
   .verdict.wrong { color: var(--bad); }
 
+  /* ---- 干线镜像采样 ---- */
+  .mirror-bar { display: flex; gap: 14px; flex-wrap: wrap; align-items: center; }
+  .mirror-stat {
+    font-family: ui-monospace, monospace; font-size: 12px;
+    background: #0f172a; border: 1px solid var(--line);
+    border-radius: 999px; padding: 3px 10px;
+  }
+  .mirror-stat.cap { color: #93c5fd; }
+  .mirror-stat.lost { color: #fca5a5; border-color: #7f1d1d; }
+  .copy-card {
+    border: 1px solid var(--line); border-radius: 10px;
+    background: var(--panel2); padding: 10px 12px; margin-top: 8px;
+  }
+  .copy-card.egress { border-left: 3px solid var(--blue); }
+  .copy-card.ingress { border-left: 3px solid var(--purple); }
+  .copy-head { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .copy-id { font-family: ui-monospace, monospace; font-weight: 700; color: #93c5fd; }
+  .copy-meta { color: var(--muted); font-size: 12px; }
+  .copy-detail { margin-top: 6px; font-size: 13px; }
+  .copy-detail .warn { color: var(--amber); }
+  .copy-empty { color: var(--muted); font-size: 13px; margin-top: 6px; }
+  .copy-result {
+    margin-top: 12px; border-radius: 10px; padding: 12px 14px;
+    background: #0b1322; border: 1px solid #334155;
+  }
+  .copy-result .swapnote { color: var(--amber); font-size: 12px; margin-top: 6px; }
+  table.attempts td { vertical-align: top; }
+  .st { display: inline-block; padding: 1px 9px; border-radius: 999px; font-size: 12px; font-weight: 600; }
+  .st.delivered { background: #14532d; color: #86efac; }
+  .st.dropped { background: #422006; color: #fde68a; }
+  .st.insufficient { background: #1e293b; color: #94a3b8; border: 1px solid #475569; }
+  .st.unsampled { background: #172554; color: #93c5fd; }
+  .attempt-copies { font-family: ui-monospace, monospace; font-size: 11px; color: #94a3b8; }
+
   .alert {
     border-radius: 10px; padding: 10px 14px; margin-bottom: 14px;
     background: #422006; border: 1px solid var(--amber); color: #fde68a;
@@ -209,6 +243,14 @@
         </label>
         <button id="btn-send">试发一帧</button>
       </div>
+      <div class="mirror-bar" style="margin-top:12px">
+        <label><input type="checkbox" id="sampling-toggle"> 开启干线镜像采样</label>
+        <span class="mirror-stat cap" id="mirror-cap"></span>
+        <span class="mirror-stat lost" id="mirror-lost"></span>
+        <button class="ghost" id="btn-read">从缓存读一份</button>
+      </div>
+      <div id="copy-result"></div>
+      <div id="cache-list"></div>
       <div id="frame-result"></div>
     </section>
 
@@ -225,7 +267,18 @@
   </div>
 
   <section class="card">
-    <h2>⑤ 操作日志</h2>
+    <h2>⑤ 试发编号与送达核对（仅以已读副本为据）</h2>
+    <table class="attempts">
+      <thead>
+        <tr><th>编号</th><th>试发</th><th>发送时进度</th><th>送达判定</th><th>依据副本（已读）</th></tr>
+      </thead>
+      <tbody id="attempts"></tbody>
+    </table>
+    <div class="sub">送达＝已读到入口副本且其观测时映射回原业务网；丢弃端＝读到本端出口副本且观测时被出口丢弃；证据不足＝缺少上述已读副本。未采样目击本身不作为判定依据。</div>
+  </section>
+
+  <section class="card">
+    <h2>⑥ 操作日志</h2>
     <div class="log" id="log"></div>
   </section>
 </main>
@@ -367,12 +420,104 @@ function renderFrameResult(r) {
       ? `✔ 帧送达对端${NET_META[r.network].label}终端（原业务网：${NET_META[r.src_network].label}）`
       : `✖ 帧被丢弃：${r.reason}`;
   el.innerHTML = `<div class="frame-result ${cls}">
-    <div class="verdict ${cls}">${verdict}</div>
+    <div class="verdict ${cls}">试发 #${r.attempt} 　${verdict}</div>
     <div class="sub" style="margin-top:6px">
       出口标签：${r.egress_tag != null ? "VLAN " + r.egress_tag : "无"} ｜
-      对端入口映射：${r.ingress_mapping ? NET_META[r.ingress_mapping].label : "无法映射"}
+      对端入口映射：${r.ingress_mapping ? NET_META[r.ingress_mapping].label : "无法映射"} ｜
+      镜像采样：${r.frame.sampled ? ("已采样 " + (r.frame.copies.length ? r.frame.copies.join("、") : "（副本全部放弃，缓存已满）")) : "未开启"}
     </div>
     <ol class="trace">${r.trace.map(t => `<li>${t}</li>`).join("")}</ol>
+  </div>`;
+}
+
+function renderSampling(s) {
+  const m = s.sampling;
+  document.getElementById("sampling-toggle").checked = m.enabled;
+  document.getElementById("mirror-cap").textContent =
+    `镜像缓存 ${m.cached}/${m.capacity}`;
+  const lost = document.getElementById("mirror-lost");
+  lost.textContent = `丢样 ${m.lost}`;
+  lost.style.visibility = m.lost ? "visible" : "hidden";
+
+  document.getElementById("cache-list").innerHTML = m.copies.length
+    ? `<h3>缓存中待读副本（先进先出）</h3>` + m.copies.map(c => `
+      <div class="copy-card ${c.point}">
+        <div class="copy-head">
+          <span class="copy-id">${c.copy_id}</span>
+          <span class="copy-meta">${c.point_label}</span>
+          <span class="copy-meta">试发 #${c.attempt}（${c.network_label}，交换机 ${c.src_switch}）</span>
+          <span class="copy-meta">观测于第 ${c.step_at_capture} 步</span>
+          <span class="tag-pill">VLAN ${c.vlan}</span>
+        </div>
+      </div>`).join("")
+    : `<div class="copy-empty">缓存为空${m.enabled ? "" : "（采样未开启）"}。</div>`;
+}
+
+const STATUS_META = {
+  delivered:    { cls: "delivered", text: "送达" },
+  dropped:      { cls: "dropped", text: "丢弃端" },
+  insufficient: { cls: "insufficient", text: "证据不足" },
+};
+
+function renderAttempts(s) {
+  const reads = s.sampling.read_copies;
+  const frames = s.sampling.frames;
+  const el = document.getElementById("attempts");
+  if (!frames.length) {
+    el.innerHTML = `<tr><td colspan="5" class="copy-empty">尚无试发编号。</td></tr>`;
+    return;
+  }
+  el.innerHTML = frames.slice().reverse().map(f => {
+    const meta = STATUS_META[f.status] || STATUS_META.insufficient;
+    const basis = f.basis.map(cid => {
+      const c = reads.find(r => r.copy_id === cid);
+      return c ? `<div>${c.copy_id} · ${c.point_label} · 观测于第 ${c.step_at_capture} 步</div>` : "";
+    }).join("") || `<span class="st insufficient">无已读副本</span>`;
+    const sampleTag = f.sampled ? "" : ` <span class="st unsampled">未采样</span>`;
+    return `<tr>
+      <td class="mono">#${f.attempt}</td>
+      <td>${f.terminal}<br><span class="copy-meta">交换机 ${f.src_switch} · ${NET_META[f.network].label}</span></td>
+      <td class="mono">第 ${f.step} 步</td>
+      <td><span class="st ${meta.cls}">${meta.text}</span>${sampleTag}</td>
+      <td class="attempt-copies">${basis}</td>
+    </tr>`;
+  }).join("");
+}
+
+function renderCopyResult(c) {
+  const el = document.getElementById("copy-result");
+  const outcome = c.point === "ingress"
+    ? (c.delivered
+        ? `入口把 VLAN ${c.vlan} 映射 → ${c.mapped_network_at_capture_label || "无法映射"}` +
+          (c.wrong_delivery ? "（<span class=\"warn\">送错网</span>）" : "")
+        : `入口丢弃（VLAN ${c.vlan}）：${c.reason}`)
+    : (c.egress_pass
+        ? `出口放行，带 VLAN ${c.vlan} 发往交换机 ${c.peer_switch}`
+        : `出口丢弃（VLAN ${c.vlan} 不在放行表），未到达交换机 ${c.peer_switch}`);
+  const swapNote = c.vlan_at_read !== c.vlan
+    ? `<div class="swapnote">读取时已换号：该编号的帧此刻若再发，出口会用 VLAN ${c.vlan_at_read}。本副本仍按观测时的配置（VLAN ${c.vlan}，第 ${c.step_at_capture} 步）解释。</div>`
+    : "";
+  el.innerHTML = `<div class="copy-result">
+    <div class="copy-head">
+      <span class="copy-id">读出副本 ${c.copy_id}</span>
+      <span class="copy-meta">${c.point_label}</span>
+      <span class="copy-meta">试发 #${c.attempt}（${c.network_label}，交换机 ${c.src_switch} → ${c.peer_switch}）</span>
+    </div>
+    <div class="copy-detail">
+      观测于第 ${c.step_at_capture} 步；尝试使用的 VLAN：
+      <span class="mono">${c.vlan}</span> ｜
+      处理结果：${outcome}
+    </div>
+    <div class="copy-meta" style="margin-top:4px">
+      观测时两端接入 VLAN：${c.src_switch} 侧
+      {${Object.entries(c.access_at_capture.src).map(([n,v]) => `${NET_META[n].label}:${v}`).join("，")}} ｜
+      ${c.peer_switch} 侧
+      {${Object.entries(c.access_at_capture.peer).map(([n,v]) => `${NET_META[n].label}:${v}`).join("，")}}
+    </div>
+    <div class="copy-meta" style="margin-top:4px">
+      读出时进度：第 ${c.current_step_at_read} 步
+    </div>
+    ${swapNote}
   </div>`;
 }
 
@@ -382,6 +527,8 @@ function renderAll(s) {
   renderTopo(s);
   renderSteps(s);
   renderMatrix(s);
+  renderSampling(s);
+  renderAttempts(s);
   renderLog(s);
 }
 
@@ -413,9 +560,31 @@ document.getElementById("btn-send").onclick = async () => {
   } catch (e) { alert(e.message); }
 };
 
+document.getElementById("sampling-toggle").onchange = async (ev) => {
+  try {
+    const data = await api("/api/sampling", {
+      method: "POST",
+      body: JSON.stringify({ enabled: ev.target.checked }),
+    });
+    renderAll(data.state);
+  } catch (e) {
+    ev.target.checked = !ev.target.checked;
+    alert(e.message);
+  }
+};
+
+document.getElementById("btn-read").onclick = async () => {
+  try {
+    const data = await api("/api/mirror/read", { method: "POST" });
+    renderCopyResult(data.copy);
+    renderAll(data.state);
+  } catch (e) { alert(e.message); }
+};
+
 document.getElementById("btn-reset").onclick = async () => {
   const data = await api("/api/reset", { method: "POST" });
   document.getElementById("frame-result").innerHTML = "";
+  document.getElementById("copy-result").innerHTML = "";
   renderAll(data.state);
 };
 

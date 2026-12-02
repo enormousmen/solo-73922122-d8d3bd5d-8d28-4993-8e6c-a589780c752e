@@ -38,6 +38,10 @@ def matrix_map(state):
 
 
 def main():
+    # 测试自行重置，避免上一次运行残留的状态影响断言
+    reset_status, reset_body = call("POST", "/api/reset", {})
+    check("测试开始前重置成功",
+          reset_status == 200 and reset_body["state"]["current_step"] == 0)
     status, body = call("GET", "/api/state")
     check("GET /api/state 返回 200", status == 200)
     check("初始共 6 个步骤", body["total_steps"] == 6)
@@ -159,12 +163,102 @@ def main():
     status, body = call("POST", "/api/step", {})
     check("完成后再执行返回 400", status == 400 and "error" in body)
 
-    # 重置
+    # ---- 干线镜像采样（HTTP 端到端）----
     status, body = call("POST", "/api/reset", {})
     check("重置后回到初始配置",
           body["state"]["current_step"] == 0
           and body["state"]["switches"]["A"]["access"] ==
           {"red": 10, "blue": 20, "green": 30})
+    check("重置后采样关闭、缓存为空、丢样归零",
+          body["state"]["sampling"]["enabled"] is False
+          and body["state"]["sampling"]["cached"] == 0
+          and body["state"]["sampling"]["lost"] == 0)
+
+    status, body = call("POST", "/api/sampling", {"enabled": "yes"})
+    check("采样开关参数非法返回 400",
+          status == 400 and "error" in body)
+    status, body = call("POST", "/api/sampling", {"enabled": True})
+    check("开启干线镜像采样", status == 200 and body["result"]["enabled"])
+
+    # 沿用试发按钮：自动编号，换号前红帧取 2 份副本
+    status, body = call("POST", "/api/frame", {"src_switch": "A", "network": "red"})
+    r = body["result"]
+    check("试发帧自动编号 #1", r["attempt"] == 1)
+    check("开启采样后帧照常送达原业务网",
+          r["delivered"] and r["ingress_mapping"] == "red")
+    check("送达帧取两份副本（出口 + 入口）",
+          r["frame"]["copies"] == ["M001", "M002"], str(r["frame"]))
+    st = body["state"]
+    check("缓存 2/4、丢样 0",
+          st["sampling"]["cached"] == 2 and st["sampling"]["lost"] == 0)
+    check("副本标注观测点与 VLAN",
+          {c["point"] for c in st["sampling"]["copies"]} == {"egress", "ingress"}
+          and all(c["vlan"] == 10 for c in st["sampling"]["copies"]))
+    check("未读副本前该编号为证据不足",
+          st["sampling"]["frames"][0]["status"] == "insufficient")
+
+    # 期间照常换号
+    for _ in range(6):
+        call("POST", "/api/step", {})
+    _, st = call("GET", "/api/state")
+    check("采样开启时换号照常完成", st["finished"] and st["current_step"] == 6)
+
+    # 换号后读旧副本：仍按观测时配置解释
+    status, body = call("POST", "/api/mirror/read", {})
+    c = body["copy"]
+    check("读出换号前的出口副本",
+          status == 200 and c["copy_id"] == "M001" and c["vlan"] == 10
+          and c["step_at_capture"] == 0)
+    check("读出时已换号：进度 6、同编号此刻 VLAN 20，但旧副本仍是 VLAN 10",
+          c["current_step_at_read"] == 6 and c["vlan_at_read"] == 20)
+    status, body = call("POST", "/api/mirror/read", {})
+    c2 = body["copy"]
+    check("读出换号前的入口副本，观测时映射回红网",
+          c2["copy_id"] == "M002" and c2["point"] == "ingress"
+          and c2["mapped_network_at_capture"] == "red")
+    _, st = call("GET", "/api/state")
+    check("读到副本后按副本标为送达",
+          st["sampling"]["frames"][0]["status"] == "delivered"
+          and st["sampling"]["frames"][0]["basis"] == ["M001", "M002"])
+    check("读出两份后缓存清空",
+          st["sampling"]["cached"] == 0
+          and [v["copy_id"] for v in st["sampling"]["read_copies"]]
+          == ["M001", "M002"])
+
+    # 缓存溢出：容量 4，有空间就收、满了舍弃并累计丢样，原帧照常转发
+    for _ in range(3):
+        status, body = call("POST", "/api/frame",
+                            {"src_switch": "B", "network": "green"})
+        frames = body["state"]["sampling"]["frames"]
+    st = body["state"]
+    check("缓存再次填满 4 份", st["sampling"]["cached"] == 4)
+    check("缓存满后第 3 次试发的副本被舍弃、丢样计数 2",
+          st["sampling"]["lost"] == 2
+          and [f for f in st["sampling"]["frames"] if f["attempt"] == 4][0]["copies"]
+          == [], str(st["sampling"]["lost"]))
+    status, body = call("POST", "/api/frame", {"src_switch": "A", "network": "red"})
+    check("溢出时原帧照常转发（新号 VLAN20 送达）",
+          body["result"]["delivered"] and body["result"]["egress_tag"] == 20)
+    check("溢出时页面丢样总数继续累计",
+          body["state"]["sampling"]["lost"] == 4)
+
+    status, body = call("POST", "/api/mirror/read", {})
+    check("每次只取出一份副本", status == 200 and body["copy"]["copy_id"] == "M003")
+    for _ in range(3):
+        status, body = call("POST", "/api/mirror/read", {})
+    check("取完剩余副本后缓存清空", status == 200 and body["state"]["sampling"]["cached"] == 0)
+    status, body = call("POST", "/api/mirror/read", {})
+    check("缓存空后读取返回 400",
+          status == 400 and "error" in body)
+
+    # 关闭采样后试发不再取副本
+    status, body = call("POST", "/api/sampling", {"enabled": False})
+    check("关闭干线镜像采样", body["state"]["sampling"]["enabled"] is False)
+    status, body = call("POST", "/api/frame", {"src_switch": "A", "network": "blue"})
+    before = body["state"]["sampling"]["cached"]
+    check("关闭采样后试发不取副本",
+          body["result"]["frame"]["sampled"] is False
+          and body["state"]["sampling"]["cached"] == before)
 
     print()
     if FAILURES:

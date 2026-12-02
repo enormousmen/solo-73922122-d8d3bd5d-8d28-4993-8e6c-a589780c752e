@@ -8,7 +8,8 @@ import os
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "app"))
 
-from engine import DrillState, EngineError, NET_ORDER, SWITCHES, TEMP_VLAN  # noqa: E402
+from engine import (DrillState, EngineError, MIRROR_CAPACITY, NET_ORDER,
+                    SWITCHES, TEMP_VLAN)  # noqa: E402
 
 FAILURES = []
 
@@ -171,6 +172,123 @@ def main():
         check("完成后再执行被拒绝", False)
     except EngineError:
         check("完成后再执行被拒绝", True)
+
+    # ==== 干线镜像采样 ====
+    ms = DrillState()
+    check("采样默认关闭", ms.snapshot()["sampling"]["enabled"] is False)
+    r0 = ms.send_frame("A", "red")
+    check("未开启采样：试发仍自动编号 #1", r0["attempt"] == 1)
+    check("未开启采样：不取副本",
+          r0["frame"]["sampled"] is False
+          and ms.snapshot()["sampling"]["cached"] == 0)
+
+    ms.set_sampling(True)
+    check("开启采样", ms.snapshot()["sampling"]["enabled"] is True)
+
+    # 采样期间每次试发仍沿用原试发按钮与自动编号
+    r1 = ms.send_frame("B", "blue")
+    s1 = ms.snapshot()["sampling"]
+    check("开启后试发编号连续（#2）", r1["attempt"] == 2)
+    check("送达帧在出口与入口各取一份副本（共 2 份）",
+          [c["copy_id"] for c in s1["copies"]] == ["M001", "M002"],
+          str([(c["copy_id"], c["point"]) for c in s1["copies"]]))
+    check("副本记录观测点与尝试使用的 VLAN",
+          all(c["point"] in ("egress", "ingress") and c["vlan"] == 20
+              for c in s1["copies"]), str(s1["copies"]))
+    check("未读副本前不能给出送达判定（证据不足）",
+          [f for f in s1["frames"] if f["attempt"] == 2][0]["status"]
+          == "insufficient")
+
+    # 缓存上限：容量 4，其余副本舍弃并计入丢样
+    for _ in range(2):
+        ms.send_frame("A", "green")
+    check("缓存满 4 份后停止收样",
+          ms.snapshot()["sampling"]["cached"] == MIRROR_CAPACITY)
+    more = ms.send_frame("A", "red")
+    s2 = ms.snapshot()["sampling"]
+    check("缓存满时按编号照常转发（试发结果正常）",
+          more["delivered"] and more["egress_tag"] == 10)
+    check("缓存满时新副本被舍弃并累计丢样",
+          s2["cached"] == MIRROR_CAPACITY and s2["lost"] >= 2, str(s2["lost"]))
+    check("舍弃的副本不挂到试发编号上",
+          [f for f in s2["frames"] if f["attempt"] == more["attempt"]][0]["copies"]
+          == [])
+
+    # 换号后读出换号前的旧副本：仍按观测时的配置解释
+    for _ in range(6):
+        ms.apply_step()
+    old_exit = ms.read_mirror()
+    check("旧副本按观测时进度解释",
+          old_exit["step_at_capture"] == 0
+          and old_exit["point"] == "egress" and old_exit["vlan"] == 20)
+    check("读出时进度已是换号完成，但旧副本 VLAN 不变",
+          old_exit["current_step_at_read"] == 6
+          and old_exit["vlan_at_read"] == 10,
+          "副本 VLAN %s，同编号此刻会使用 VLAN %s"
+          % (old_exit["vlan"], old_exit["vlan_at_read"]))
+    old_in = ms.read_mirror()
+    check("旧入口副本的观测时映射为原业务网",
+          old_in["point"] == "ingress"
+          and old_in["mapped_network_at_capture"] == "blue"
+          and old_in["step_at_capture"] == 0)
+    s3 = ms.snapshot()["sampling"]
+    f2 = [f for f in s3["frames"] if f["attempt"] == 2][0]
+    check("读到旧副本后按副本给出送达判定",
+          f2["status"] == "delivered" and f2["basis"] == ["M001", "M002"],
+          str(f2))
+    check("每次读取只取出一份副本（先进先出）",
+          [c["copy_id"] for c in s3["copies"]] == ["M003", "M004"],
+          str([c["copy_id"] for c in s3["copies"]]))
+    check("已读出副本不留在缓存中",
+          all(c["copy_id"] not in ("M001", "M002") for c in s3["copies"]))
+
+    # 换号后新试发：采样使用新号
+    st7 = DrillState()
+    for _ in range(6):
+        st7.apply_step()
+    st7.set_sampling(True)
+    r4 = st7.send_frame("A", "red")
+    s4 = st7.snapshot()["sampling"]
+    check("换号后采样：副本记录新 VLAN 20",
+          r4["egress_tag"] == 20
+          and [c["vlan"] for c in s4["copies"]] == [20, 20])
+    st7.read_mirror(); st7.read_mirror()
+    f4 = [f for f in st7.snapshot()["sampling"]["frames"]
+          if f["attempt"] == r4["attempt"]][0]
+    check("换号后入口副本映射回红网 → 送达",
+          f4["status"] == "delivered", str(f4))
+
+    # 出口丢弃帧：只取一份出口副本，读后判为丢弃端
+    st5 = DrillState()
+    st5.apply_step(); st5.apply_step(); st5.apply_step()  # 第 3 步后出口断流
+    st5.set_sampling(True)
+    rd = st5.send_frame("A", "red")
+    s5 = st5.snapshot()["sampling"]
+    check("出口丢弃帧只取一份副本",
+          rd["reached_peer"] is False
+          and [c["point"] for c in s5["copies"]] == ["egress"]
+          and s5["copies"][0]["egress_pass"] is False)
+    st5.read_mirror()
+    f5 = [f for f in st5.snapshot()["sampling"]["frames"]
+          if f["attempt"] == rd["attempt"]][0]
+    check("读到出口丢弃副本后判为丢弃端", f5["status"] == "dropped", str(f5))
+
+    # 样本被舍弃的编号：没有已读副本，只能标证据不足
+    st6 = DrillState()
+    st6.set_sampling(True)
+    for _ in range(3):
+        st6.send_frame("A", "red")  # 第 3 帧的 2 份副本全部舍弃
+    for _ in range(4):
+        st6.read_mirror()
+    f6 = [f for f in st6.snapshot()["sampling"]["frames"]
+          if f["attempt"] == 3][0]
+    check("副本被舍弃的编号：读数后仍为证据不足",
+          f6["status"] == "insufficient" and f6["basis"] == [], str(f6))
+    try:
+        st6.read_mirror()
+        check("缓存空时读取被拒绝", False)
+    except EngineError:
+        check("缓存空时读取被拒绝", True)
 
     print()
     if FAILURES:
