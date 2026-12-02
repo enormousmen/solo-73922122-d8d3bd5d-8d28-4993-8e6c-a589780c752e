@@ -1,0 +1,8 @@
+services:
+  vlan-drill:
+    build: .
+    image: vlan-drill:latest
+    container_name: vlan-drill
+    ports:
+      - "5000:5000"
+    restart: unless-stopped

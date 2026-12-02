@@ -1,0 +1,425 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VLAN 换号演练 · 双交换机干线</title>
+<style>
+  :root {
+    --bg: #0f172a; --panel: #1e293b; --panel2: #273449;
+    --line: #334155; --text: #e2e8f0; --muted: #94a3b8;
+    --red: #ef4444; --blue: #3b82f6; --green: #22c55e;
+    --amber: #f59e0b; --purple: #a855f7;
+    --ok: #22c55e; --bad: #ef4444; --warn: #f59e0b;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC",
+                 system-ui, sans-serif;
+    font-size: 14px; line-height: 1.55;
+  }
+  header {
+    padding: 18px 24px; background: var(--panel);
+    border-bottom: 1px solid var(--line);
+    display: flex; align-items: center; gap: 16px; flex-wrap: wrap;
+  }
+  header h1 { font-size: 19px; margin: 0; }
+  .badge {
+    display: inline-block; padding: 3px 10px; border-radius: 999px;
+    font-size: 12px; font-weight: 600;
+  }
+  .badge.run { background: #1d4ed8; color: #fff; }
+  .badge.done { background: #15803d; color: #fff; }
+  .spacer { flex: 1; }
+  main { padding: 20px 24px 60px; max-width: 1280px; margin: 0 auto; }
+  .grid { display: grid; gap: 16px; }
+  .grid.two { grid-template-columns: 1fr 1fr; }
+  @media (max-width: 980px) { .grid.two { grid-template-columns: 1fr; } }
+  section.card {
+    background: var(--panel); border: 1px solid var(--line);
+    border-radius: 12px; padding: 16px 18px;
+  }
+  h2 { font-size: 15px; margin: 0 0 12px; color: #cbd5e1; }
+  h3 { font-size: 13px; margin: 14px 0 6px; color: var(--muted); }
+
+  /* ---- 拓扑 ---- */
+  .topo { display: grid; grid-template-columns: 1fr 150px 1fr; align-items: start; gap: 10px; }
+  .switch-box {
+    background: var(--panel2); border: 1px solid var(--line);
+    border-radius: 10px; padding: 12px;
+  }
+  .switch-box h3 { margin-top: 0; font-size: 14px; color: var(--text); }
+  .trunk-box { text-align: center; padding-top: 30px; color: var(--muted); font-size: 12px; }
+  .trunk-line {
+    height: 4px; border-radius: 2px; margin: 8px 0;
+    background: linear-gradient(90deg, #475569, #94a3b8, #475569);
+  }
+  .vlan-chip {
+    display: inline-block; min-width: 34px; text-align: center;
+    padding: 2px 7px; border-radius: 6px; font-weight: 700;
+    font-size: 12px; color: #fff; margin-right: 6px;
+  }
+  .chip-red { background: var(--red); }
+  .chip-blue { background: var(--blue); }
+  .chip-green { background: var(--green); }
+  .chip-temp { background: var(--purple); }
+  .port-row {
+    display: flex; align-items: center; gap: 8px;
+    padding: 6px 8px; border-radius: 8px; margin-bottom: 6px;
+    background: #1b2740; border: 1px solid transparent;
+  }
+  .port-row.changed { border-color: var(--amber); }
+  .port-name { color: var(--muted); font-family: ui-monospace, monospace; font-size: 12px; min-width: 62px; }
+  .term { flex: 1; }
+  .trunk-allowed { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .tag-pill {
+    font-family: ui-monospace, monospace; font-size: 12px;
+    padding: 2px 8px; border-radius: 999px;
+    background: #0f172a; border: 1px solid var(--line);
+  }
+  .tag-pill.temp { color: #d8b4fe; border-color: var(--purple); }
+  .vlan-db { font-size: 12px; color: var(--muted); margin-top: 8px; }
+
+  /* ---- 步骤 ---- */
+  .step {
+    border: 1px solid var(--line); border-radius: 10px;
+    padding: 12px 14px; margin-bottom: 10px; background: var(--panel2);
+  }
+  .step.done { border-color: #166534; background: #14291e; }
+  .step.current { border-color: var(--amber); box-shadow: 0 0 0 1px var(--amber) inset; }
+  .step-head { display: flex; align-items: center; gap: 10px; }
+  .step-no {
+    width: 26px; height: 26px; border-radius: 50%; flex: none;
+    display: flex; align-items: center; justify-content: center;
+    font-weight: 700; font-size: 13px;
+    background: #334155; color: #cbd5e1;
+  }
+  .step.done .step-no { background: #16a34a; color: #fff; }
+  .step.current .step-no { background: var(--amber); color: #1f2937; }
+  .step-title { flex: 1; font-weight: 600; }
+  .step-actions { margin: 8px 0 0 36px; color: var(--muted); font-size: 13px; }
+  .step-actions li { margin: 2px 0; }
+  .step-btns { margin: 10px 0 0 36px; display: flex; gap: 10px; flex-wrap: wrap; }
+
+  button {
+    border: 0; border-radius: 8px; padding: 8px 16px;
+    font-size: 13px; font-weight: 600; cursor: pointer;
+    color: #fff; background: #2563eb;
+  }
+  button:hover:not(:disabled) { filter: brightness(1.12); }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  button.ghost { background: #475569; }
+  button.danger { background: #b45309; }
+  button.gray { background: #334155; }
+
+  /* ---- 矩阵 ---- */
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { padding: 8px 10px; text-align: left; border-bottom: 1px solid var(--line); }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; }
+  .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 6px; }
+  .dot.ok { background: var(--ok); }
+  .dot.off { background: var(--warn); }
+  .dot.wrong { background: var(--bad); }
+  .mono { font-family: ui-monospace, monospace; }
+  .reason { color: var(--amber); font-size: 12px; }
+
+  /* ---- 试帧 ---- */
+  .frame-form { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+  select {
+    background: var(--panel2); color: var(--text);
+    border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px;
+  }
+  .frame-result {
+    margin-top: 14px; border-radius: 10px; padding: 14px;
+    background: var(--panel2); border: 1px solid var(--line);
+  }
+  .frame-result.ok { border-color: #16a34a; }
+  .frame-result.drop { border-color: var(--amber); }
+  .frame-result.wrong { border-color: var(--bad); }
+  .trace { margin: 10px 0 0; padding-left: 20px; }
+  .trace li { margin: 4px 0; }
+  .verdict { font-size: 15px; font-weight: 700; }
+  .verdict.ok { color: var(--ok); }
+  .verdict.drop { color: var(--warn); }
+  .verdict.wrong { color: var(--bad); }
+
+  .alert {
+    border-radius: 10px; padding: 10px 14px; margin-bottom: 14px;
+    background: #422006; border: 1px solid var(--amber); color: #fde68a;
+  }
+  .alert.hidden { display: none; }
+
+  /* ---- 日志 ---- */
+  .log {
+    max-height: 260px; overflow-y: auto; font-size: 12px;
+    background: #0b1322; border-radius: 8px; padding: 10px 12px;
+    font-family: ui-monospace, monospace; color: #a5b4fc;
+  }
+  .log div { margin: 3px 0; }
+  .log .seq { color: #64748b; margin-right: 8px; }
+  .sub { color: var(--muted); font-size: 12px; margin-top: 4px; }
+  .legend { display: flex; gap: 16px; flex-wrap: wrap; font-size: 12px; color: var(--muted); margin-top: 10px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>双交换机 VLAN 换号演练</h1>
+  <span id="phase-badge" class="badge run">进行中</span>
+  <span class="sub" id="progress-text"></span>
+  <span class="spacer"></span>
+  <button class="gray" id="btn-reset">重置演练</button>
+</header>
+
+<main class="grid">
+  <div id="failure-alert" class="alert hidden"></div>
+
+  <section class="card">
+    <h2>① 拓扑与当前配置（两台交换机经一条干线 Trunk1 相连）</h2>
+    <div class="topo" id="topo"></div>
+    <div class="legend">
+      <span><span class="vlan-chip chip-red" style="margin:0">10/20</span> 红网（10→20）</span>
+      <span><span class="vlan-chip chip-blue" style="margin:0">20/10</span> 蓝网（20→10）</span>
+      <span><span class="vlan-chip chip-green" style="margin:0">30</span> 绿网（不参与换号）</span>
+      <span><span class="vlan-chip chip-temp" style="margin:0">99</span> 临时号（换号后释放）</span>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>② 逐步换号（每步只改一台交换机，可模拟失败并自动回滚重试）</h2>
+    <div id="steps"></div>
+  </section>
+
+  <div class="grid two">
+    <section class="card">
+      <h2>③ 试发帧（从任一端发送，按出口标签与对端入口映射推演）</h2>
+      <div class="frame-form">
+        <label>发送端
+          <select id="f-src">
+            <option value="A">交换机 A 侧终端</option>
+            <option value="B">交换机 B 侧终端</option>
+          </select>
+        </label>
+        <label>业务网
+          <select id="f-net">
+            <option value="red">红网终端（原业务网：红）</option>
+            <option value="blue">蓝网终端（原业务网：蓝）</option>
+            <option value="green">绿网终端（原业务网：绿）</option>
+          </select>
+        </label>
+        <button id="btn-send">试发一帧</button>
+      </div>
+      <div id="frame-result"></div>
+    </section>
+
+    <section class="card">
+      <h2>④ 全流向连通矩阵（共 6 条：2 端 × 3 网）</h2>
+      <table>
+        <thead>
+          <tr><th>流向</th><th>状态</th><th>出口标签</th><th>对端映射 / 丢弃原因</th></tr>
+        </thead>
+        <tbody id="matrix"></tbody>
+      </table>
+      <div class="sub">约束：换号期间红/蓝允许暂时断流，但任何帧只能送到原业务网，绝不送错；绿网全程通行。</div>
+    </section>
+  </div>
+
+  <section class="card">
+    <h2>⑤ 操作日志</h2>
+    <div class="log" id="log"></div>
+  </section>
+</main>
+
+<script>
+const NET_META = {
+  red:   { label: "红网", cls: "chip-red" },
+  blue:  { label: "蓝网", cls: "chip-blue" },
+  green: { label: "绿网", cls: "chip-green" },
+};
+let STATE = null;
+
+async function api(path, opts) {
+  const resp = await fetch(path, Object.assign(
+    { headers: { "Content-Type": "application/json" } }, opts));
+  const data = await resp.json();
+  if (!resp.ok) throw new Error(data.error || ("HTTP " + resp.status));
+  return data;
+}
+
+function vlanChip(vlan, tempVlan) {
+  const cls = vlan === tempVlan ? "chip-temp"
+    : (vlan === 10 ? "chip-blue" : vlan === 20 ? "chip-red" : "chip-green");
+  return `<span class="vlan-chip ${cls}">VLAN ${vlan}</span>`;
+}
+
+function renderTopo(s) {
+  const swHtml = (name) => {
+    const sw = s.switches[name];
+    const initial = { red: s.networks.red.initial_vlan, blue: s.networks.blue.initial_vlan, green: 30 };
+    const rows = s.net_order.map(net => {
+      const v = sw.access[net];
+      const changed = v !== initial[net];
+      return `<div class="port-row ${changed ? "changed" : ""}">
+        <span class="port-name">${s.access_ports[name][net]}</span>
+        ${vlanChip(v, s.temp_vlan)}
+        <span class="term">${s.terminals[name][net]}（${NET_META[net].label}）</span>
+      </div>`;
+    }).join("");
+    const allowed = sw.trunk_allowed.map(v =>
+      `<span class="tag-pill ${v === s.temp_vlan ? "temp" : ""}">VLAN ${v}</span>`).join("");
+    const db = Object.entries(sw.vlans)
+      .map(([v, nm]) => `${v}:${nm}`).join("，");
+    return `<div class="switch-box">
+      <h3>交换机 ${name}</h3>
+      ${rows}
+      <h3>干线端口 ${s.trunk_port} 放行表</h3>
+      <div class="trunk-allowed">${allowed}</div>
+      <div class="vlan-db">VLAN 库：${db}</div>
+    </div>`;
+  };
+  document.getElementById("topo").innerHTML =
+    swHtml("A") +
+    `<div class="trunk-box">
+       <div>干线 ${s.trunk_port}</div>
+       <div class="trunk-line"></div>
+       <div>Tagged Trunk</div>
+     </div>` +
+    swHtml("B");
+}
+
+function renderSteps(s) {
+  const el = document.getElementById("steps");
+  el.innerHTML = s.steps.map(st => {
+    const actions = st.actions.map(a => `<li>${a}</li>`).join("");
+    let btns = "";
+    if (st.status === "current") {
+      btns = `<div class="step-btns">
+        <button data-act="ok" data-step="${st.id}">执行本步（交换机 ${st.switch}）</button>
+        <button class="danger" data-act="fail" data-step="${st.id}">模拟本步失败</button>
+      </div>`;
+    } else if (st.status === "done") {
+      btns = `<div class="step-btns"><span class="reason">✔ 已完成</span></div>`;
+    } else {
+      btns = `<div class="step-btns"><span class="sub">待执行</span></div>`;
+    }
+    return `<div class="step ${st.status}">
+      <div class="step-head">
+        <span class="step-no">${st.id}</span>
+        <span class="step-title">${st.title}</span>
+      </div>
+      <ul class="step-actions">${actions}</ul>
+      ${btns}
+    </div>`;
+  }).join("");
+  el.querySelectorAll("button[data-act]").forEach(btn => {
+    btn.onclick = () => doStep(btn.dataset.act === "fail");
+  });
+}
+
+function renderMatrix(s) {
+  document.getElementById("matrix").innerHTML = s.matrix.map(m => {
+    const dot = m.wrong_delivery ? "wrong" : (m.delivered ? "ok" : "off");
+    const status = m.wrong_delivery ? "送错网!" : (m.delivered ? "通行" : "断流");
+    const detail = m.delivered
+      ? `入口映射 → ${m.delivered_network_label}（${m.src_switch === "A" ? "B" : "A"} 侧终端）`
+      : `<span class="reason">${m.reason}</span>`;
+    const tag = m.egress_tag != null ? `VLAN ${m.egress_tag}` : "—（出口前丢弃）";
+    return `<tr>
+      <td><span class="dot ${dot}"></span>${m.terminal} → 对端${NET_META[m.network].label}</td>
+      <td>${status}</td>
+      <td class="mono">${tag}</td>
+      <td>${detail}</td>
+    </tr>`;
+  }).join("");
+}
+
+function renderLog(s) {
+  const el = document.getElementById("log");
+  el.innerHTML = s.logs.map(l =>
+    `<div><span class="seq">#${l.seq}</span>${l.message}</div>`).join("");
+  el.scrollTop = el.scrollHeight;
+}
+
+function renderHeader(s) {
+  const badge = document.getElementById("phase-badge");
+  badge.className = "badge " + (s.finished ? "done" : "run");
+  badge.textContent = s.finished ? "换号完成" : "进行中";
+  document.getElementById("progress-text").textContent =
+    `进度 ${s.current_step}/${s.total_steps}` +
+    (s.interrupted_flows.length
+      ? `　当前断流 ${s.interrupted_flows.length} 条（${s.interrupted_flows.map(f => f.network_label).join("、")}）`
+      : "　当前无断流");
+  const alert = document.getElementById("failure-alert");
+  if (s.last_failure) {
+    alert.classList.remove("hidden");
+    alert.textContent = `⚠ 第 ${s.last_failure.step_id} 步（交换机 ${s.last_failure.switch}）${s.last_failure.message}`;
+  } else {
+    alert.classList.add("hidden");
+  }
+}
+
+function renderFrameResult(r) {
+  const el = document.getElementById("frame-result");
+  const cls = r.wrong_delivery ? "wrong" : (r.delivered ? "ok" : "drop");
+  const verdict = r.wrong_delivery
+    ? `⚠ 送错网：本应送达${NET_META[r.src_network].label}，实际送到${NET_META[r.network].label}`
+    : r.delivered
+      ? `✔ 帧送达对端${NET_META[r.network].label}终端（原业务网：${NET_META[r.src_network].label}）`
+      : `✖ 帧被丢弃：${r.reason}`;
+  el.innerHTML = `<div class="frame-result ${cls}">
+    <div class="verdict ${cls}">${verdict}</div>
+    <div class="sub" style="margin-top:6px">
+      出口标签：${r.egress_tag != null ? "VLAN " + r.egress_tag : "无"} ｜
+      对端入口映射：${r.ingress_mapping ? NET_META[r.ingress_mapping].label : "无法映射"}
+    </div>
+    <ol class="trace">${r.trace.map(t => `<li>${t}</li>`).join("")}</ol>
+  </div>`;
+}
+
+function renderAll(s) {
+  STATE = s;
+  renderHeader(s);
+  renderTopo(s);
+  renderSteps(s);
+  renderMatrix(s);
+  renderLog(s);
+}
+
+async function refresh() {
+  renderAll((await api("/api/state")));
+}
+
+async function doStep(simFail) {
+  try {
+    const data = await api("/api/step", {
+      method: "POST",
+      body: JSON.stringify({ simulate_failure: simFail }),
+    });
+    renderAll(data.state);
+  } catch (e) { alert(e.message); }
+}
+
+document.getElementById("btn-send").onclick = async () => {
+  try {
+    const data = await api("/api/frame", {
+      method: "POST",
+      body: JSON.stringify({
+        src_switch: document.getElementById("f-src").value,
+        network: document.getElementById("f-net").value,
+      }),
+    });
+    renderFrameResult(data.result);
+    renderAll(data.state);
+  } catch (e) { alert(e.message); }
+};
+
+document.getElementById("btn-reset").onclick = async () => {
+  const data = await api("/api/reset", { method: "POST" });
+  document.getElementById("frame-result").innerHTML = "";
+  renderAll(data.state);
+};
+
+refresh();
+</script>
+</body>
+</html>
